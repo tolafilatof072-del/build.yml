@@ -1,0 +1,246 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Accept SDK licenses
+        run: |
+          SM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1)
+          echo "sdkmanager: $SM"
+          yes | "$SM" --licenses > /dev/null 2>&1 || true
+          "$SM" "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1 || true
+
+      - name: Generate project
+        run: |
+          mkdir -p app/src/main/java/com/example/rb120
+
+          cat > settings.gradle.kts << 'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "rb120"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts << 'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties << 'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle.kts << 'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.rb120"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.rb120"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="RB 120 FPS"
+                  android:allowBackup="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/rb120/MainActivity.kt << 'EOF'
+          package com.example.rb120
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val d = resources.displayMetrics.density
+                  val pad = (16 * d).toInt()
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(pad, pad, pad, pad)
+
+                  val title = TextView(this)
+                  title.text = "RB 120 FPS"
+                  title.textSize = 24f
+                  root.addView(title)
+
+                  status = TextView(this)
+                  status.textSize = 13f
+                  status.setPadding(0, pad / 2, 0, pad)
+                  root.addView(status)
+
+                  for (hz in listOf(60, 90, 120, 144)) {
+                      root.addView(makeButton("$hz Hz") { setRate(hz) })
+                  }
+                  root.addView(makeButton("Авто") { setAuto() })
+
+                  setContentView(root)
+                  status.text = "Root: " + (if (isRoot()) "есть" else "нет")
+              }
+
+              private fun makeButton(text: String, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = text
+                  b.textSize = 18f
+                  b.setOnClickListener { onClick() }
+                  b.layoutParams = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.WRAP_CONTENT
+                  )
+                  return b
+              }
+
+              private fun sh(cmd: String): String {
+                  return try {
+                      val p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
+                      val out = p.inputStream.bufferedReader().readText().trim()
+                      val err = p.errorStream.bufferedReader().readText().trim()
+                      p.waitFor()
+                      if (out.isNotEmpty()) out else err
+                  } catch (e: Exception) {
+                      "ошибка: " + e.message
+                  }
+              }
+
+              private fun isRoot(): Boolean = sh("id").contains("uid=0")
+
+              private fun findModeId(hz: Int): Int {
+                  val dump = sh("dumpsys display")
+                  val re = Regex("id=(\\d+),\\s*width=\\d+,\\s*height=\\d+,\\s*fps=([0-9.]+)")
+                  var best = 0
+                  var bestDiff = Double.MAX_VALUE
+                  for (m in re.findAll(dump)) {
+                      val id = m.groupValues[1].toIntOrNull() ?: continue
+                      val fps = m.groupValues[2].toDoubleOrNull() ?: continue
+                      val diff = kotlin.math.abs(fps - hz)
+                      if (diff < bestDiff && diff < 3.0) {
+                          bestDiff = diff
+                          best = id
+                      }
+                  }
+                  return best
+              }
+
+              private fun setRate(hz: Int) {
+                  val v = "$hz.0"
+                  val cmd = "settings put system peak_refresh_rate " + v + "; " +
+                      "settings put system min_refresh_rate " + v + "; " +
+                      "settings put global preferredDisplayModeId " + findModeId(hz)
+                  sh(cmd)
+                  status.text = "Задано " + hz + " Hz\npeak: " +
+                      sh("settings get system peak_refresh_rate") + "\nmin: " +
+                      sh("settings get system min_refresh_rate")
+              }
+
+              private fun setAuto() {
+                  sh(
+                      "settings delete system peak_refresh_rate; " +
+                          "settings delete system min_refresh_rate; " +
+                          "settings delete global preferredDisplayModeId"
+                  )
+                  status.text = "Авто\npeak: " +
+                      sh("settings get system peak_refresh_rate") + "\nmin: " +
+                      sh("settings get system min_refresh_rate")
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle :app:assembleDebug --stacktrace
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rb120-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0
+          name: RB 120 FPS
+          files: app/build/outputs/apk/debug/app-debug.apk
